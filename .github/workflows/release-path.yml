@@ -35,6 +35,10 @@ on:
         description: The checks a release waits for on integration's head, one name a line; each must have run there and passed
         type: string
         default: ""
+      named-only:
+        description: Release on the named checks alone, as main's rules merge, where a repository runs checks main does not require
+        type: boolean
+        default: false
 
 jobs:
   release-path:
@@ -67,6 +71,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHECKS: ${{ inputs.checks }}
+          NAMED_ONLY: ${{ inputs.named-only }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -79,6 +84,12 @@ jobs:
           # which calls this again; one failed leaves the commit unreleased
           runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs" --paginate --jq '.check_runs[] | select(.name | startswith("release-path") | not) | "\(.status) \(.conclusion) \(.name)"')
           statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status" --jq '.statuses[] | select(.context != "Release head") | "\(.state) \(.context)"')
+          # a repository releasing on its named checks alone reads only those, as main's rules read only the ones they require
+          if [ "$NAMED_ONLY" = true ]; then
+            named() { awk -v want="$CHECKS" -v skip="$1" 'BEGIN { n = split(want, a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1 }
+              { k = $0; for (i = 0; i < skip; i++) sub(/^[^ ]+ /, "", k); if (k in w) print }'; }
+            runs=$(named 2 <<<"$runs"); statuses=$(named 1 <<<"$statuses")
+          fi
           if grep -q '^\(queued\|in_progress\|waiting\|requested\|pending\)' <<<"$runs" || grep -q '^pending' <<<"$statuses"; then
             echo "integration's $sha has checks still running:"; printf '%s\n%s\n' "$runs" "$statuses"; exit 0
           fi
