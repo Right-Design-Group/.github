@@ -1,15 +1,135 @@
-# One release path (right-design-app #12705): a green integration releases itself to main, and main returns into
-# integration and develop. The flow itself is Right-Design-Group/.github's release-path.yml.
-name: Release path
+# One release path (right-design-app #12705, every repository): work lands on integration; a green integration releases
+# itself to main as a release/* pull request; main returns into integration, and integration into develop.
+#
+# A repository calls it from .github/workflows/release-path.yml:
+#
+#   on:
+#     push: { branches: [integration, main] }
+#     pull_request: { branches: [main], types: [opened, reopened, synchronize, edited] }   # once main requires Release head
+#     workflow_run: { workflows: ["<each CI workflow that runs on integration's pushes>"], types: [completed], branches: [integration] }
+#     workflow_dispatch:
+#   permissions: { contents: write, pull-requests: write, statuses: write, checks: read }
+#   jobs:
+#     release-path:
+#       uses: Right-Design-Group/.github/.github/workflows/release-path.yml@main
+#       with: { checks: "<each check a release waits for>" }   # none where the repository runs no CI
+#
+# What each event does:
+# - a push to integration, a CI run finishing on it, or a dispatch: release integration's head once every check on it has
+#   finished green. One release stands at a time, and integration's commits pile up behind it.
+# - a push to main: main returns into integration, and integration into develop where develop exists. A return that
+#   conflicts stands as an auto-backmerge/<from>-into-<into> pull request for a person.
+# - a pull request into main: the `Release head` status says whether its head may reach main, release/* and hotfix/*
+#   alone. It refuses nothing until main's rules require it.
+#
+# Pushes and pull requests made with the workflow token start no workflow, so the release merges and returns in this
+# same run rather than waiting on a push to main.
 on:
-  push:
-    branches: [integration, main]
-  workflow_dispatch:
-permissions:
-  contents: write
-  pull-requests: write
-  statuses: write
-  checks: read
+  workflow_call:
+    inputs:
+      runs-on:
+        description: The runner label
+        type: string
+        default: ubuntu-latest
+      checks:
+        description: The checks a release waits for on integration's head, one name a line; each must have run there and passed
+        type: string
+        default: ""
+
 jobs:
   release-path:
-    uses: Right-Design-Group/.github/.github/workflows/release-path.yml@main
+    runs-on: ${{ inputs.runs-on }}
+    concurrency:
+      group: release-path-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Release head
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ github.event.pull_request.head.ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$HEAD" in
+            release/*|hotfix/*) state=success; says="a release or a hotfix reaches main" ;;
+            *) state=failure; says="main takes releases only: retarget this pull request to integration" ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" -f context="Release head" -f description="$says" >/dev/null
+          echo "$HEAD: $says"
+
+      - uses: actions/checkout@v4
+        if: github.event_name != 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Release integration's head
+        if: github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref_name == 'main')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKS: ${{ inputs.checks }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin main integration
+          sha=$(git rev-parse origin/integration)
+          if git merge-base --is-ancestor "$sha" origin/main; then echo "main holds integration's $sha: nothing to release"; exit 0; fi
+
+          # every check on the commit, this workflow's own runs aside: one still running waits for its run to finish,
+          # which calls this again; one failed leaves the commit unreleased
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs" --paginate --jq '.check_runs[] | select(.name | startswith("release-path") | not) | "\(.status) \(.conclusion) \(.name)"')
+          statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status" --jq '.statuses[] | select(.context != "Release head") | "\(.state) \(.context)"')
+          if grep -q '^\(queued\|in_progress\|waiting\|requested\|pending\)' <<<"$runs" || grep -q '^pending' <<<"$statuses"; then
+            echo "integration's $sha has checks still running:"; printf '%s\n%s\n' "$runs" "$statuses"; exit 0
+          fi
+          if grep -vq '^completed \(success\|skipped\|neutral\) \|^$' <<<"$runs" || grep -vq '^success \|^$' <<<"$statuses"; then
+            echo "integration's $sha is not green, so it is not released:"; printf '%s\n%s\n' "$runs" "$statuses"; exit 0
+          fi
+
+          # a check the repository names that has not posted on the commit yet is one still to come, not one passed
+          while IFS= read -r want; do
+            [ -z "$want" ] && continue
+            grep -qxF "completed success $want" <<<"$runs" || grep -qxF "success $want" <<<"$statuses" ||
+              { echo "integration's $sha has no passing $want yet"; exit 0; }
+          done <<<"$CHECKS"
+
+          standing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --json headRefName,number --jq '[.[] | select(.headRefName | startswith("release/"))][0].number // empty')
+          if [ -n "$standing" ]; then echo "release #$standing stands; integration's $sha waits behind it"; exit 0; fi
+
+          branch="release/$(date -u +%Y-%m-%d-%H%M)"
+          git push -q origin "$sha:refs/heads/$branch"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=success -f context="Release head" -f description="a release reaches main" >/dev/null
+          closes=$(git log --format=%B "origin/main..$sha" | grep -oiE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' | sort -u | sed 's/^/- /' || true)
+          body=$(printf 'Releases integration at %s, green on every check.\n\n%s\n' "$sha" "$closes")
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "Release $sha" --body "$body")
+          echo "opened $url"
+          gh pr merge "$url" --merge --delete-branch
+          echo "released $sha"
+
+      - name: Return main into integration, and integration into develop
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          back() {
+            from=$1 into=$2
+            git ls-remote --exit-code --heads origin "$into" >/dev/null || { echo "no $into here"; return 0; }
+            git fetch -q origin "$from" "$into"
+            if git merge-base --is-ancestor "origin/$from" "origin/$into"; then echo "$into holds $from"; return 0; fi
+            git checkout -q -B "return-$into" "origin/$into"
+            if git merge -q --no-edit "origin/$from" -m "Merge $from into $into"; then
+              git push -q origin "HEAD:$into" && { echo "$from returned into $into"; return 0; }
+            fi
+            git merge --abort 2>/dev/null || true
+            pr="auto-backmerge/$from-into-$into"
+            git push -q -f origin "origin/$from:refs/heads/$pr"
+            gh pr list --repo "$GITHUB_REPOSITORY" --head "$pr" --base "$into" --state open --json number --jq '.[0].number // empty' | grep -q . ||
+              gh pr create --repo "$GITHUB_REPOSITORY" --base "$into" --head "$pr" --title "Return $from into $into: it conflicts" \
+                --body "$from does not merge into $into on its own. Resolve the conflict on this branch and merge it."
+            echo "$from does not return into $into: it conflicts, and stands as $pr"
+          }
+          back main integration
+          back integration develop

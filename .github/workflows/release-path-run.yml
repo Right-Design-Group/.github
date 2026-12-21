@@ -1,0 +1,15 @@
+# One release path (right-design-app #12705): a green integration releases itself to main, and main returns into
+# integration and develop. The flow itself is Right-Design-Group/.github's release-path.yml.
+name: Release path
+on:
+  push:
+    branches: [integration, main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: write
+  checks: read
+jobs:
+  release-path:
+    uses: Right-Design-Group/.github/.github/workflows/release-path.yml@main
