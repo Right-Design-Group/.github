@@ -9,7 +9,7 @@
 #     pull_request: { branches: [main], types: [opened, reopened, synchronize, edited] }   # once main requires Release head
 #     workflow_run: { workflows: ["<each CI workflow that runs on integration's pushes>"], types: [completed], branches: [integration] }
 #     workflow_dispatch:
-#   permissions: { contents: write, pull-requests: write, statuses: write, checks: read }
+#   permissions: { contents: write, pull-requests: write, statuses: write, checks: read, issues: write }
 #   jobs:
 #     release-path:
 #       uses: Right-Design-Group/.github/.github/workflows/release-path.yml@main
@@ -98,6 +98,29 @@ jobs:
             done <<<"$CHECKS"
           }
 
+          # what each pull request merged in these commits says: "Closes #N" stands in the body of a request merged into
+          # integration, in no commit, and GitHub closes an issue only from a merge into the default branch
+          merged_bodies() {
+            local n
+            for n in $(git log --format=%s "$1" | sed -nE 's/^Merge pull request #([0-9]+) .*/\1/p; s/.*\(#([0-9]+)\)$/\1/p' | sort -un); do
+              gh api "repos/$GITHUB_REPOSITORY/pulls/$n" --jq 'select(.merged_at) | .body // ""' || echo "could not read #$n" >&2
+            done
+          }
+
+          # a merge made with the workflow token closes no issue, so the release closes what it carries. That takes
+          # issues: write from the calling workflow; without it each issue is named in a warning and nothing fails
+          close_issues() {
+            local n
+            for n in $(grep -oE '[0-9]+' <<<"$2" | sort -un); do
+              [ "$(gh api "repos/$GITHUB_REPOSITORY/issues/$n" --jq 'if .pull_request then "request" else .state end' 2>/dev/null)" = open ] || continue
+              if gh issue close "$n" --repo "$GITHUB_REPOSITORY" --reason completed --comment "On main with $1. Reopen it if a part is missing."; then
+                echo "closed #$n"
+              else
+                echo "::warning::#$n is on main and stands open: the calling workflow gives no issues: write"
+              fi
+            done
+          }
+
           # one release: the newest commit on integration's own line that main does not hold and that is green. A newer
           # commit still running releases when its run finishes; main's returns into integration run no CI, so they are
           # passed over for the green commit beneath them
@@ -113,12 +136,13 @@ jobs:
             branch="release/$(date -u +%Y-%m-%d-%H%M%S)"
             git push -q origin "$sha:refs/heads/$branch" || return 1
             gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=success -f context="Release head" -f description="a release reaches main" >/dev/null
-            closes=$(git log --format=%B "origin/main..$sha" | grep -oiE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' | sort -u | sed 's/^/- /' || true)
+            closes=$({ git log --format=%B "origin/main..$sha"; merged_bodies "origin/main..$sha"; } | grep -oiE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' | tr A-Z a-z | sort -u | sed 's/^/- /' || true)
             body=$(printf 'Releases integration at %s, green on every check.\n\n%s\n' "$sha" "$closes")
             url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "Release $sha" --body "$body") || return 1
             echo "opened $url"
             gh pr merge "$url" --merge --delete-branch || { echo "$url did not merge; it stands"; return 1; }
             echo "released $sha"
+            close_issues "$url" "$closes"
           }
 
           # once a release merges, integration's green commits that it did not carry release in turn
